@@ -6,3 +6,4 @@ app/.cxx/
 local.properties
 *.iml
 *.mp4
+*.sdp

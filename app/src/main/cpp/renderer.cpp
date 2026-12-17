@@ -141,7 +141,7 @@ static GLuint compile(GLenum type, const char* src) {
     return s;
 }
 
-static GLuint link(const char* vs, const char* fs) {
+static GLuint linkProgram(const char* vs, const char* fs) {
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
     if (!v || !f) return 0;
     GLuint p = glCreateProgram();
@@ -181,7 +181,7 @@ bool Renderer::init(const EglContext& egl, const Layout& layout) {
     glGenFramebuffers(1, &fbo_);
     glGenVertexArrays(1, &emptyVao_);
 
-    faceProg_ = link(kFullscreenVS, kFaceFS.c_str());
+    faceProg_ = linkProgram(kFullscreenVS, kFaceFS.c_str());
     if (!faceProg_) return false;
     lookupCommon(faceProg_, faceU_);
     faceIndexLoc_ = glGetUniformLocation(faceProg_, "uFace");
@@ -190,7 +190,7 @@ bool Renderer::init(const EglContext& egl, const Layout& layout) {
     faceRectLoc_ = glGetUniformLocation(faceProg_, "uRect");
 
     if (egl.hasMultiview) {
-        eyeProg_ = link(kEyeVS, kEyeFS.c_str());
+        eyeProg_ = linkProgram(kEyeVS, kEyeFS.c_str());
         if (!eyeProg_) return false;
         lookupCommon(eyeProg_, eyeU_);
         eyeViewProjLoc_ = glGetUniformLocation(eyeProg_, "uViewProj");

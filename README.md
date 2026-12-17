@@ -1,10 +1,12 @@
 # Cube Video for Meta Quest
 
-Plays a cubemap-projected video all around the viewer on Meta Quest 2, Quest Pro and Quest 3/3S.
+Plays a cubemap-projected video or a basic RTP/H.264 stream all around the viewer on Meta Quest 2, Quest Pro and Quest 3/3S.
 It is written in C++ with OpenXR and OpenGL ES 3. It uses no engine and no Java.
 
 ```
-video.mp4 ─► AMediaExtractor ─► AMediaCodec (HW decode) ─► AImageReader (GPU buffers)
+video.mp4 ─► AMediaExtractor ─┐
+                              ├─► AMediaCodec (HW decode) ─► AImageReader (GPU buffers)
+RTP/H.264 ─► RTP depacketizer ─┘
                                                                 │ AHardwareBuffer → EGLImage
                                                                 ▼ (zero copy)
                                                   GL_TEXTURE_EXTERNAL_OES (the 3x2 atlas)
@@ -23,7 +25,8 @@ video.mp4 ─► AMediaExtractor ─► AMediaCodec (HW decode) ─► AImageRea
 | `app/src/main/cpp/main.cpp` | `android_main`: start-up, event loop, shutdown |
 | `app/src/main/cpp/xr_app.*` | OpenXR instance/session/space, swapchains, picking the render path, frame loop |
 | `app/src/main/cpp/egl_context.*` | Headless GLES 3 context and extension entry points |
-| `app/src/main/cpp/video_decoder.*` | Hardware decode into an `AImageReader`, timed to the video's timestamps, loops at the end |
+| `app/src/main/cpp/video_decoder.*` | File/stream input and hardware decode into an `AImageReader` |
+| `app/src/main/cpp/rtp_h264_receiver.*` | Minimal unicast RTP/H.264 depacketizer driven by an SDP file |
 | `app/src/main/cpp/renderer.*` | Zero-copy frame binding, the shaders, the cube-face and multiview passes |
 | `app/src/main/cpp/layout.*` | Reads `cubemap.cfg` (atlas layout, EAC, stereo, yaw, …) |
 | `tools/cubemap.cfg` | Annotated example config |
@@ -48,13 +51,55 @@ Install the app:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Make a test video:
+Make a test video (used below as an example RTP sender source):
+
+On Windows, use the `python` command for the Python installation with Pillow:
+
+```powershell
+python tools\make_test_pattern.py -o test_cubemap.mp4
+```
+
+On macOS or Linux:
 
 ```bash
 python3 tools/make_test_pattern.py -o test_cubemap.mp4
 ```
 
-Push the video to the app's folder (it must be named `video.mp4` there):
+### Play a unicast RTP/H.264 stream (prototype)
+
+The app uses `stream.sdp` if it exists in its external files folder; otherwise it falls back to `video.mp4`.
+The included [tools/stream.sdp](./tools/stream.sdp) template configures UDP port 5004 and payload type 96:
+
+`5004` is the UDP port the Quest listens on; `96` is the RTP payload type and must match the sender.
+The receiver binds to all network interfaces. The SDP connection address is not used for binding.
+Push the file to the app's external files folder:
+
+```bash
+adb push tools/stream.sdp /sdcard/Android/data/com.example.cubevideo/files/stream.sdp
+```
+
+Find the Quest's reachable Wi-Fi IP address, then start the app and send an H.264 stream from a PC
+on the same network (replace the address as needed):
+
+```bash
+ffmpeg -re -stream_loop -1 -i test_cubemap.mp4 -an \
+  -c:v libx264 -preset ultrafast -tune zerolatency -bf 0 -g 30 \
+  -x264-params repeat-headers=1 -f rtp rtp://192.168.1.50:5004
+```
+
+Start the sender within 15 seconds of launching the app when the SDP does not include
+`sprop-parameter-sets`. The receiver waits for in-band SPS/PPS and an IDR keyframe to configure the
+hardware decoder. The stream must be H.264/AVC, use RTP clock rate 90000, and contain the same 3x2
+cubemap layout expected by `cubemap.cfg`. Allow inbound UDP port 5004 on the Quest/network.
+
+This is an experimental unicast receiver: it handles single-NAL, STAP-A and FU-A RTP payloads, but
+does not implement packet reordering/retransmission, RTCP, audio, multicast, RTSP negotiation,
+or reconnection/keyframe requests. It is intended for a trusted local network, not an exposed or
+untrusted network. A production receiver should use a mature media stack and add stream recovery.
+
+### Play a file
+
+When no `stream.sdp` file exists, push the video to the app's folder (it must be named `video.mp4` there):
 
 ```bash
 adb shell mkdir -p /sdcard/Android/data/com.example.cubevideo/files

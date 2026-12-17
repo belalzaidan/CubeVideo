@@ -17,6 +17,7 @@ add_library(cubevideo SHARED
     egl_context.cpp
     layout.cpp
     video_decoder.cpp
+    rtp_h264_receiver.cpp
     renderer.cpp
     xr_app.cpp)
 

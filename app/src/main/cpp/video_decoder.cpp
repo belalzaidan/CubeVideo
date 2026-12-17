@@ -60,12 +60,50 @@ bool VideoDecoder::open(const std::string& path) {
     AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height_);
     LOGI("video %s %dx%d", mime.c_str(), width_, height_);
 
+    const bool configured = configureCodec(format, mime);
+    AMediaFormat_delete(format);
+    return configured;
+}
+
+bool VideoDecoder::openRtp(const std::string& sdpPath) {
+    rtpMode_ = true;
+    if (!rtpReceiver_.openSdp(sdpPath, width_, height_)) {
+        LOGE("could not parse SDP or bind its RTP port: %s", sdpPath.c_str());
+        return false;
+    }
+
+    if (rtpReceiver_.sps().empty() || rtpReceiver_.pps().empty()) {
+        LOGI("waiting for H.264 SPS/PPS and an IDR frame on the SDP RTP port");
+        if (!rtpReceiver_.waitForInitialKeyframe(15000, width_, height_)) {
+            LOGE("timed out waiting for H.264 SPS/PPS and IDR frame");
+            return false;
+        }
+    }
+
+    AMediaFormat* format = AMediaFormat_new();
+    if (!format) return false;
+    AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width_);
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height_);
+
+    std::vector<uint8_t> csd0{0, 0, 0, 1};
+    csd0.insert(csd0.end(), rtpReceiver_.sps().begin(), rtpReceiver_.sps().end());
+    std::vector<uint8_t> csd1{0, 0, 0, 1};
+    csd1.insert(csd1.end(), rtpReceiver_.pps().begin(), rtpReceiver_.pps().end());
+    AMediaFormat_setBuffer(format, "csd-0", csd0.data(), csd0.size());
+    AMediaFormat_setBuffer(format, "csd-1", csd1.data(), csd1.size());
+    LOGI("RTP H.264 %dx%d", width_, height_);
+    const bool configured = configureCodec(format, "video/avc");
+    AMediaFormat_delete(format);
+    return configured;
+}
+
+bool VideoDecoder::configureCodec(AMediaFormat* format, const std::string& mime) {
     // PRIVATE format: the decoder writes its native YUV layout; the GPU samples it
     // through an external texture, which does the YUV->RGB conversion for free.
     if (AImageReader_newWithUsage(width_, height_, AIMAGE_FORMAT_PRIVATE,
                                   AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &reader_) != AMEDIA_OK) {
         LOGE("AImageReader_newWithUsage failed");
-        AMediaFormat_delete(format);
         return false;
     }
     ANativeWindow* window = nullptr;
@@ -74,10 +112,8 @@ bool VideoDecoder::open(const std::string& path) {
     codec_ = AMediaCodec_createDecoderByType(mime.c_str());
     if (!codec_ || AMediaCodec_configure(codec_, format, window, nullptr, 0) != AMEDIA_OK) {
         LOGE("could not create/configure a %s decoder for %dx%d", mime.c_str(), width_, height_);
-        AMediaFormat_delete(format);
         return false;
     }
-    AMediaFormat_delete(format);
     codecStarted_ = AMediaCodec_start(codec_) == AMEDIA_OK;
     return codecStarted_;
 }
@@ -98,6 +134,11 @@ void VideoDecoder::stop() {
 }
 
 void VideoDecoder::run() {
+    if (rtpMode_) {
+        runRtp();
+        return;
+    }
+
     bool inputDone = false;
     bool clockStarted = false;
     int64_t clockBaseUs = 0;  // wall time corresponding to presentation time 0
@@ -150,5 +191,58 @@ void VideoDecoder::run() {
             LOGI("decoder output format: %s", AMediaFormat_toString(f));
             AMediaFormat_delete(f);
         }
+    }
+}
+
+void VideoDecoder::runRtp() {
+    std::vector<std::vector<uint8_t>> pending;
+    std::vector<int64_t> timestamps;
+    constexpr size_t kMaxPendingAccessUnits = 8;
+
+    while (running_) {
+        std::vector<uint8_t> accessUnit;
+        int64_t ptsUs = 0;
+        if (rtpReceiver_.receiveAccessUnit(accessUnit, ptsUs, 10)) {
+            if (pending.size() == kMaxPendingAccessUnits) {
+                pending.erase(pending.begin());
+                timestamps.erase(timestamps.begin());
+                LOGW("RTP decoder is behind; dropping an old access unit");
+            }
+            pending.push_back(std::move(accessUnit));
+            timestamps.push_back(ptsUs);
+        }
+
+        if (!pending.empty()) {
+            const ssize_t input = AMediaCodec_dequeueInputBuffer(codec_, 0);
+            if (input >= 0) {
+                size_t capacity = 0;
+                uint8_t* buffer = AMediaCodec_getInputBuffer(codec_, input, &capacity);
+                if (buffer && pending.front().size() <= capacity) {
+                    std::memcpy(buffer, pending.front().data(), pending.front().size());
+                    AMediaCodec_queueInputBuffer(codec_, input, 0, pending.front().size(),
+                                                 timestamps.front(), 0);
+                    pending.erase(pending.begin());
+                    timestamps.erase(timestamps.begin());
+                } else {
+                    LOGW("dropping oversized or unavailable RTP access unit");
+                    AMediaCodec_queueInputBuffer(codec_, input, 0, 0, 0, 0);
+                    pending.erase(pending.begin());
+                    timestamps.erase(timestamps.begin());
+                }
+            }
+        }
+
+        AMediaCodecBufferInfo info;
+        ssize_t output = 0;
+        do {
+            output = AMediaCodec_dequeueOutputBuffer(codec_, &info, 0);
+            if (output >= 0) {
+                AMediaCodec_releaseOutputBuffer(codec_, output, true);
+            } else if (output == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                AMediaFormat* format = AMediaCodec_getOutputFormat(codec_);
+                LOGI("RTP decoder output format: %s", AMediaFormat_toString(format));
+                AMediaFormat_delete(format);
+            }
+        } while (output >= 0);
     }
 }
